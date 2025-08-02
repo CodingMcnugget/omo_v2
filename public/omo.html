@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Way box omo test</title>
+    <style>
+        /* 在这里将背景色修改为黑色 */
+        body { font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; background: black url("omo.png") no-repeat fixed center; margin: 0; }
+        
+        /* 其他样式保持不变，因为容器是白色背景，文字可以正常显示 */
+        #container { text-align: center; background: rgba(255,255,255,0.5); padding: 20px 40px; border-radius: 10px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); }
+        #mode-selection { margin-bottom: 20px; font-size: 1.1em; }
+        #mode-selection label { margin: 0 10px; cursor: pointer; }
+        #video-container { margin-top: 15px; background: #000; width: 320px; height: 240px; display: none; /* 默认隐藏 */ margin-left: auto; margin-right: auto; border-radius: 5px; }
+        #videoFeed { width: 100%; height: 100%; display: block; transform: scaleX(-1); /* 镜像效果 */}
+        #controls button { font-size: 1.2em; padding: 15px 25px; margin: 10px; border-radius: 50px; border: none; cursor: pointer; transition: all 0.2s; }
+        #startButton { background-color: #4CAF50; color: white; }
+        #stopButton { background-color: #f44336; color: white; }
+        #startButton:disabled, #stopButton:disabled { background-color: #cccccc; cursor: not-allowed; }
+        #status { margin-top: 20px; font-size: 1.1em; color: #555; height: 30px; }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <h1>Way Box OMO Test</h1>
+        
+        <div id="mode-selection">
+            <input type="radio" id="mode-audio" name="session-mode" value="audio" checked>
+            <label for="mode-audio">Audio</label>
+            <input type="radio" id="mode-video" name="session-mode" value="video">
+            <label for="mode-video">Video</label>
+        </div>
+
+        <div id="controls">
+            <button id="startButton">Start Convo</button>
+            <button id="stopButton" disabled>End Convo</button>
+        </div>
+
+        <div id="video-container">
+            <video id="videoFeed" autoplay muted playsinline></video>
+        </div>
+        <canvas id="videoCanvas" style="display: none;" width="640" height="480"></canvas>
+
+        <div id="status">After selecting the mode, click “Start Session” to connect.</div>
+    </div>
+
+    <script>
+        // JavaScript 逻辑部分保持不变
+        const startButton = document.getElementById('startButton');
+        const stopButton = document.getElementById('stopButton');
+        const statusDiv = document.getElementById('status');
+        const videoContainer = document.getElementById('video-container');
+        const videoFeed = document.getElementById('videoFeed');
+        const videoCanvas = document.getElementById('videoCanvas');
+        
+        let socket;
+        let audioContext;
+        let microphoneNode;
+        let mediaStream; 
+        let videoInterval; 
+
+        let audioQueue = [];
+        let isPlaying = false;
+        
+        startButton.onclick = async () => {
+            startButton.disabled = true;
+            statusDiv.textContent = 'Initializing...';
+            
+            const selectedMode = document.querySelector('input[name="session-mode"]:checked').value;
+            if (selectedMode === 'video') {
+                videoContainer.style.display = 'block';
+            }
+
+            if (!audioContext) {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            } else if (audioContext.state === 'suspended') {
+                await audioContext.resume();
+            }
+
+            try {
+                socket = await connectWebSocket(selectedMode);
+                statusDiv.textContent = 'Connection successful, initializing media...';
+            } catch (err) {
+                statusDiv.textContent = 'Connection failed, please check the server';
+                startButton.disabled = false;
+                videoContainer.style.display = 'none';
+                return;
+            }
+
+            try {
+                await audioContext.audioWorklet.addModule('audio-processor.js');
+                const workletNode = new AudioWorkletNode(audioContext, 'audio-processor', {
+                    processorOptions: { sampleRate: audioContext.sampleRate }
+                });
+
+                workletNode.port.onmessage = (event) => {
+                    const pcmDataBuffer = event.data;
+                    if (socket && socket.readyState === WebSocket.OPEN) {
+                        const base64Audio = bufferToBase64(pcmDataBuffer);
+                        const message = JSON.stringify({
+                            type: 'audio',
+                            data: base64Audio
+                        });
+                        socket.send(message);
+                    }
+                };
+
+                const constraints = { 
+                    audio: true, 
+                    video: selectedMode === 'video' ? { width: 640, height: 480 } : false 
+                };
+                mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+                
+                microphoneNode = audioContext.createMediaStreamSource(mediaStream);
+                microphoneNode.connect(workletNode);
+
+                if (selectedMode === 'video' && mediaStream.getVideoTracks().length > 0) {
+                    videoFeed.srcObject = mediaStream;
+                    startVideoProcessing();
+                }
+
+                stopButton.disabled = false;
+                statusDiv.textContent = 'Session has begun, please speak... (Headphones recommended)';
+
+            } catch(err) {
+                console.error("error", err);
+                statusDiv.textContent = 'error_4。';
+                startButton.disabled = false;
+                if(socket) socket.close();
+                videoContainer.style.display = 'none';
+            }
+        };
+        
+        stopButton.onclick = () => {
+            if (videoInterval) {
+                clearInterval(videoInterval);
+                videoInterval = null;
+            }
+
+            if (mediaStream) {
+                mediaStream.getTracks().forEach(track => track.stop());
+                mediaStream = null;
+            }
+
+            if (microphoneNode) {
+                microphoneNode.disconnect();
+                microphoneNode = null;
+            }
+
+            if (socket && socket.readyState === WebSocket.OPEN) {
+                socket.close();
+            }
+
+            videoFeed.srcObject = null;
+            videoContainer.style.display = 'none';
+            startButton.disabled = false;
+            stopButton.disabled = true;
+            statusDiv.textContent = 'The session has ended.';
+        };
+
+        function connectWebSocket(mode) {
+            return new Promise((resolve, reject) => {
+                const ws = new WebSocket(`wss://omo-web.onrender.com/api/live?mode=${mode}`);
+                
+                ws.onopen = () => {
+                    resolve(ws);
+                };
+
+                ws.onmessage = async (event) => {
+                    const base64Data = event.data;
+                    const binaryString = window.atob(base64Data);
+                    const len = binaryString.length;
+                    const bytes = new Uint8Array(len);
+                    for (let i = 0; i < len; i++) {
+                        bytes[i] = binaryString.charCodeAt(i);
+                    }
+                    
+                    const wavBuffer = createWavHeader(bytes.buffer, 24000);
+                    const audioBuffer = await audioContext.decodeAudioData(wavBuffer);
+                    
+                    audioQueue.push(audioBuffer);
+                    if (!isPlaying) {
+                        playQueue();
+                    }
+                };
+
+                ws.onerror = (err) => {
+                    console.error('WebSocket Error:', err);
+                    reject(err);
+                };
+
+                ws.onclose = () => {
+                    if (!stopButton.disabled) {
+                        stopButton.onclick();
+                        statusDiv.textContent = '连接意外断开';
+                    }
+                };
+            });
+        }
+
+        function startVideoProcessing() {
+            const canvasContext = videoCanvas.getContext('2d');
+            videoInterval = setInterval(() => {
+                if (socket && socket.readyState === WebSocket.OPEN) {
+                    canvasContext.drawImage(videoFeed, 0, 0, videoCanvas.width, videoCanvas.height);
+                    const base64Image = videoCanvas.toDataURL('image/jpeg', 0.7).split(',')[1];
+                    const message = JSON.stringify({
+                        type: 'video',
+                        data: base64Image
+                    });
+                    socket.send(message);
+                }
+            }, 1000); 
+        }
+        
+        async function playQueue() {
+            if (audioQueue.length === 0) {
+                isPlaying = false;
+                return;
+            }
+            isPlaying = true;
+            
+            const source = audioContext.createBufferSource();
+            source.buffer = audioQueue.shift();
+            source.connect(audioContext.destination);
+            source.start();
+            
+            source.onended = () => {
+                playQueue();
+            };
+        }
+
+        function createWavHeader(pcmData, sampleRate) {
+            const numChannels = 1;
+            const bitsPerSample = 16;
+            const dataLength = pcmData.byteLength;
+            const blockAlign = (numChannels * bitsPerSample) / 8;
+            const byteRate = sampleRate * blockAlign;
+            const buffer = new ArrayBuffer(44 + dataLength);
+            const view = new DataView(buffer);
+            function writeString(view, offset, string) {
+                for (let i = 0; i < string.length; i++) {
+                    view.setUint8(offset + i, string.charCodeAt(i));
+                }
+            }
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + dataLength, true);
+            writeString(view, 8, 'WAVE');
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, numChannels, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, byteRate, true);
+            view.setUint16(32, blockAlign, true);
+            view.setUint16(34, bitsPerSample, true);
+            writeString(view, 36, 'data');
+            view.setUint32(40, dataLength, true);
+            new Uint8Array(buffer, 44).set(new Uint8Array(pcmData));
+            return buffer;
+        }
+
+        function bufferToBase64(buffer) {
+            let binary = '';
+            const bytes = new Uint8Array(buffer);
+            const len = bytes.byteLength;
+            for (let i = 0; i < len; i++) {
+                binary += String.fromCharCode(bytes[i]);
+            }
+            return window.btoa(binary);
+        }
+    </script>
+</body>
+</html>
